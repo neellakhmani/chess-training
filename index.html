@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chess Trainer</title>
+<style>
+:root{--bg:#121c26;--panel:#1b2a38;--ink:#e9eff3;--mute:#8fa3b3;--gold:#f0b84a;--ok:#5fcf8a;--bad:#ef6b6b;--l:#c9d3e3;--d:#6a82ab}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:560px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font:600 28px Georgia,serif;margin:0 0 12px}
+.p{background:var(--panel);border-radius:10px;padding:14px;margin:12px 0}
+input{width:100%;padding:10px;margin:4px 0 10px;border-radius:6px;border:1px solid #33485b;background:#0f1822;color:var(--ink);font:inherit}
+button{padding:10px 16px;border:0;border-radius:6px;background:var(--gold);color:#1a1a1a;font:600 15px system-ui;cursor:pointer}
+button.g{background:#2b4054;color:var(--ink)}
+button:disabled{opacity:.5}
+button:focus-visible{outline:2px solid #fff;outline-offset:2px}
+#bd{display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;border-radius:6px;overflow:hidden;margin:10px 0}
+.sq{display:flex;align-items:center;justify-content:center;padding:0;border-radius:0;font-size:clamp(24px,8vw,44px);line-height:1}
+.sq.sel{box-shadow:inset 0 0 0 4px var(--gold)}
+.m{color:var(--mute);min-height:24px;margin:8px 0 0}
+</style></head><body>
+<h1>Chess Trainer</h1>
+<div id="out" class="p"><p>Sign in to sync your games and mistakes across your devices.</p><button id="in">Sign in with Google</button></div>
+<div id="app" hidden>
+  <div class="p">
+    <label>Chess.com username<input id="cc" autocapitalize="off"></label>
+    <label>Lichess username<input id="li" autocapitalize="off"></label>
+    <button id="sv" class="g">Save usernames</button> <button id="so" class="g">Sign out</button>
+  </div>
+  <div class="p"><button id="an">Analyze new games</button><p id="msg" class="m"></p></div>
+  <div class="p"><b id="cnt"></b><div id="bd"></div><div id="info"></div><button id="nx" class="g" hidden>Next position</button></div>
+</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/chess.js/0.10.3/chess.min.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+// 1) PASTE YOUR firebaseConfig VALUES HERE
+const CFG={apiKey:"AIzaSyCFunGhwZEquyvYgakzGTyc7Voj1TtGNMI",authDomain:"chess-evaluator.firebaseapp.com",projectId:"chess-evaluator",storageBucket:"chess-evaluator.firebasestorage.app",messagingSenderId:"98335819586",appId:"1:98335819586:web:55fc6165fb3aa91fecaadb"};
+
+if(CFG.apiKey==="AIzaSyCFunGhwZEquyvYgakzGTyc7Voj1TtGNMI")document.body.insertAdjacentHTML('afterbegin','<p class="p">Paste your firebaseConfig into index.html first.</p>');
+firebase.initializeApp(CFG);
+const auth=firebase.auth(),db=firebase.firestore();
+db.enablePersistence().catch(()=>{});
+
+const $=id=>document.getElementById(id),say=t=>$('msg').textContent=t;
+let U,M=[],cur=null,sel=null,sf=null,resolver=null,lastScore=0;
+const G={k:'♚',q:'♛',r:'♜',b:'♝',n:'♞',p:'♟'};
+
+// ---------- sign-in and settings ----------
+$('in').onclick=()=>auth.signInWithPopup(new firebase.auth.GoogleAuthProvider()).catch(e=>alert(e.message));
+$('so').onclick=()=>auth.signOut();
+auth.onAuthStateChanged(async u=>{
+  U=u;$('out').hidden=!!u;$('app').hidden=!u;if(!u)return;
+  const s=await db.doc(`users/${u.uid}/settings/main`).get();
+  if(s.exists){$('cc').value=s.data().cc||'';$('li').value=s.data().li||''}
+  load();
+});
+$('sv').onclick=()=>{db.doc(`users/${U.uid}/settings/main`).set({cc:$('cc').value.trim(),li:$('li').value.trim()});say('Usernames saved.')};
+
+// ---------- drill ----------
+async function load(){
+  const q=await db.collection(`users/${U.uid}/mistakes`).get();
+  M=q.docs.map(d=>({id:d.id,...d.data()}));next();
+}
+function next(){
+  const d=M.filter(m=>m.due<=Date.now()).sort((a,b)=>a.due-b.due);
+  $('cnt').textContent=`${M.length} saved mistakes, ${d.length} due`;
+  $('nx').hidden=true;sel=null;cur=d[0]||null;
+  if(!cur){$('bd').innerHTML='';$('info').textContent=M.length?'Nothing due right now. Come back later.':'No mistakes yet. Play some games, then press Analyze new games.';return}
+  $('info').textContent='Find the better move for '+(cur.fen.split(' ')[1]==='w'?'White':'Black')+'. Tap the piece, then its destination.';
+  draw();
+}
+function draw(){
+  const flip=cur.fen.split(' ')[1]==='b',B=Array.from({length:8},()=>Array(8).fill(''));
+  cur.fen.split(' ')[0].split('/').forEach((r,i)=>{let f=0;for(const ch of r){if(/\d/.test(ch))f+=+ch;else B[7-i][f++]=ch}});
+  let h='';
+  for(let i=0;i<8;i++)for(let j=0;j<8;j++){
+    const rk=flip?i:7-i,fl=flip?7-j:j,p=B[rk][fl],name='abcdefgh'[fl]+(rk+1),w=p&&p===p.toUpperCase();
+    h+=`<button class="sq${sel===name?' sel':''}" data-s="${name}" aria-label="${name}" style="background:${(rk+fl)%2?'var(--l)':'var(--d)'};color:${w?'#fff':'#111'};text-shadow:0 0 2px ${w?'#000':'#fff'}">${p?G[p.toLowerCase()]:''}</button>`;
+  }
+  $('bd').innerHTML=h;
+}
+$('bd').onclick=e=>{
+  const b=e.target.closest('.sq');if(!b||!cur||!$('nx').hidden)return;
+  const s=b.dataset.s;
+  if(!sel){sel=s;draw();return}
+  if(sel===s){sel=null;draw();return}
+  const mv=sel+s;sel=null;
+  const ok=mv===cur.best.slice(0,4),box=ok?Math.min((cur.box||0)+1,5):0;
+  const due=Date.now()+(ok?[1,2,4,8,16,32][box]*864e5:6e5);
+  Object.assign(cur,{box,due});
+  db.doc(`users/${U.uid}/mistakes/${cur.id}`).update({box,due});
+  $('info').innerHTML=ok?'<b style="color:var(--ok)">Correct.</b>':`<b style="color:var(--bad)">Not quite.</b> Better was ${cur.best}. You played ${cur.played} in the game.`;
+  $('nx').hidden=false;draw();
+};
+$('nx').onclick=next;
+
+// ---------- engine ----------
+function initSF(){return new Promise(res=>{
+  const blob=new Blob(["importScripts('https://cdn.jsdelivr.net/npm/stockfish.js@10.0.2/stockfish.js')"]);
+  sf=new Worker(URL.createObjectURL(blob));
+  sf.onmessage=e=>{
+    const l=typeof e.data==='string'?e.data:'';
+    if(l==='uciok')sf.postMessage('isready');
+    else if(l==='readyok')res();
+    else if(l.startsWith('info')&&l.includes(' score ')){
+      const m=l.match(/score (cp|mate) (-?\d+)/);
+      if(m)lastScore=m[1]==='cp'?+m[2]:(+m[2]>0?1:-1)*(10000-Math.abs(+m[2]));
+    }else if(l.startsWith('bestmove')&&resolver){const r=resolver;resolver=null;r({cp:lastScore,best:l.split(' ')[1]})}
+  };
+  sf.postMessage('uci');
+})}
+const ev=fen=>new Promise(r=>{resolver=r;lastScore=0;sf.postMessage('position fen '+fen);sf.postMessage('go depth 10')});
+
+// ---------- game import ----------
+async function fromCC(u){
+  const a=(await(await fetch(`https://api.chess.com/pub/player/${u}/games/archives`)).json()).archives;
+  if(!a||!a.length)return[];
+  const gm=(await(await fetch(a[a.length-1])).json()).games||[];
+  return gm.filter(g=>g.rules==='chess'&&g.pgn).slice(-8).map(g=>({id:'cc_'+g.url.split('/').pop(),pgn:g.pgn,white:g.white.username.toLowerCase()===u.toLowerCase()}));
+}
+async function fromLI(u){
+  const r=await fetch(`https://lichess.org/api/games/user/${u}?max=8&pgnInJson=true`,{headers:{Accept:'application/x-ndjson'}});
+  return(await r.text()).trim().split('\n').filter(Boolean).map(l=>JSON.parse(l))
+    .filter(g=>g.variant==='standard'&&g.pgn)
+    .map(g=>({id:'li_'+g.id,pgn:g.pgn,white:(g.players.white.user?.name||'').toLowerCase()===u.toLowerCase()}));
+}
+
+// ---------- analysis ----------
+async function game(g){
+  const src=new Chess(),b=new Chess(),out=[];
+  if(src.load_pgn(g.pgn)){
+    const h=src.history({verbose:true});
+    for(let i=0;i<Math.min(h.length,16);i++){
+      const m=h[i];
+      if((m.color==='w')===g.white){
+        const fen=b.fen(),e0=await ev(fen),pl=m.from+m.to+(m.promotion||'');
+        if(pl!==e0.best){
+          b.move(m);
+          const e1=await ev(b.fen()),loss=e0.cp+e1.cp;
+          if(loss>=100&&e0.cp>-300&&e0.cp<5000)out.push({fen,played:pl,best:e0.best,loss,box:0,due:0,game:g.id});
+          continue;
+        }
+      }
+      b.move(m);
+    }
+  }
+  const bt=db.batch();
+  out.forEach(o=>{const id=o.fen.replace(/[\/ ]/g,'_');if(!M.some(x=>x.id===id))bt.set(db.doc(`users/${U.uid}/mistakes/${id}`),o)});
+  bt.set(db.doc(`users/${U.uid}/games/${g.id}`),{at:Date.now()});
+  await bt.commit();
+}
+async function run(){
+  const cc=$('cc').value.trim(),li=$('li').value.trim();
+  if(!cc&&!li){say('Enter a username first.');return}
+  const done=new Set((await db.collection(`users/${U.uid}/games`).get()).docs.map(d=>d.id));
+  say('Fetching games...');
+  let gs=[];
+  if(cc)gs.push(...await fromCC(cc));
+  if(li)gs.push(...await fromLI(li));
+  gs=gs.filter(g=>!done.has(g.id));
+  if(!gs.length){say('No new games.');return}
+  if(!sf){say('Loading engine...');await initSF()}
+  let n=0;
+  for(const g of gs){say(`Analyzing game ${++n} of ${gs.length}...`);await game(g)}
+  say(`Done. ${gs.length} games analyzed.`);load();
+}
+$('an').onclick=async()=>{
+  $('an').disabled=true;
+  try{await run()}catch(e){say('Error: '+e.message)}
+  $('an').disabled=false;
+};
+</script>
+</body></html>
